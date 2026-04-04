@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Auto-transcode trigger: EventBridge catches Deadline Cloud step completions,
+  Lambda checks if image sequences were produced, launches Fargate transcode.
+
+Parameters:
+  FarmId:
+    Type: String
+    Default: farm-4494c0749acf48a88e65768c71e285f0
+  QueueId:
+    Type: String
+    Default: queue-da1043cf04dd42f1982f5c4f7f1d57ad
+  Bucket:
+    Type: String
+    Default: cleanplatefx-bucket-1419213583
+  AccountId:
+    Type: String
+    Default: "501200255528"
+  EcrRepo:
+    Type: String
+    Default: deadline-transcode
+  EcsCluster:
+    Type: String
+    Default: deadline-transcode-cluster
+  ExecRoleArn:
+    Type: String
+    Default: "arn:aws:iam::501200255528:role/ecsTaskExecutionRole"
+  TaskRoleArn:
+    Type: String
+    Default: "arn:aws:iam::501200255528:role/deadline-transcode-task-role"
+  LogGroup:
+    Type: String
+    Default: /ecs/deadline-transcode
+  SubnetId:
+    Type: String
+    Default: subnet-07cbc337c1f874872
+  SecurityGroupId:
+    Type: String
+    Default: sg-0fc8ecb63bbbbdfdd
+  Mode:
+    Type: String
+    Default: prores
+    AllowedValues: [prores, h264]
+  Fps:
+    Type: String
+    Default: "24000/1001"
+  DryRun:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  LambdaS3Key:
+    Type: String
+    Default: lambda/transcode_trigger.zip
+
+Resources:
+
+  # ── IAM Role for the Lambda ───────────────────────────────────────────────
+  TriggerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: deadline-transcode-trigger-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: deadline-transcode-trigger-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # CloudWatch Logs for Lambda itself
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*"
+              # Read Deadline Cloud step info
+              - Effect: Allow
+                Action:
+                  - deadline:GetStep
+                Resource: !Sub "arn:aws:deadline:${AWS::Region}:${AWS::AccountId}:farm/${FarmId}/*"
+              # Read manifests + check output existence in S3
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:HeadObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${Bucket}"
+                  - !Sub "arn:aws:s3:::${Bucket}/*"
+              # Register task definitions and run Fargate tasks
+              - Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                  - ecs:RunTask
+                Resource: "*"
+              # Pass the existing ECS roles to the Fargate task
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Ref ExecRoleArn
+                  - !Ref TaskRoleArn
+
+  # ── Lambda Function ───────────────────────────────────────────────────────
+  TriggerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: deadline-transcode-trigger
+      Runtime: python3.11
+      Handler: transcode_trigger.handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt TriggerLambdaRole.Arn
+      Code:
+        S3Bucket: !Ref Bucket
+        S3Key: !Ref LambdaS3Key
+      Environment:
+        Variables:
+          BUCKET: !Ref Bucket
+          FARM_ID: !Ref FarmId
+          QUEUE_ID: !Ref QueueId
+          ACCOUNT_ID: !Ref AccountId
+          REGION: !Ref AWS::Region
+          ECR_REPO: !Ref EcrRepo
+          ECS_CLUSTER: !Ref EcsCluster
+          EXEC_ROLE_ARN: !Ref ExecRoleArn
+          TASK_ROLE_ARN: !Ref TaskRoleArn
+          LOG_GROUP: !Ref LogGroup
+          SUBNET_ID: !Ref SubnetId
+          SECURITY_GROUP_ID: !Ref SecurityGroupId
+          MODE: !Ref Mode
+          FPS: !Ref Fps
+          DRY_RUN: !Ref DryRun
+
+  # ── EventBridge Rule ──────────────────────────────────────────────────────
+  StepCompletedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: deadline-step-completed-transcode
+      Description: Triggers transcode Lambda when a Deadline Cloud step completes
+      EventPattern:
+        source:
+          - aws.deadline
+        detail-type:
+          - Step Status Changed
+        detail:
+          farmId:
+            - !Ref FarmId
+          status:
+            - COMPLETED
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt TriggerLambda.Arn
+          Id: TranscodeTriggerTarget
+
+  # ── Permission for EventBridge to invoke Lambda ───────────────────────────
+  EventBridgeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TriggerLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt StepCompletedRule.Arn
+
+Outputs:
+  LambdaArn:
+    Value: !GetAtt TriggerLambda.Arn
+  EventRuleArn:
+    Value: !GetAtt StepCompletedRule.Arn
