@@ -79,3 +79,6 @@ farm ID, queue ID, bucket, or account ID changes.
 3. Launches all tasks simultaneously on Fargate
 4. Each container: downloads all EXR blobs → runs FFmpeg → uploads MOV/MP4 to S3
 5. Optionally tails CloudWatch logs until `[done]`
+
+
+python transcode_launch.py --job job-1dd7bcc417dc42ba877690000e2a15f5

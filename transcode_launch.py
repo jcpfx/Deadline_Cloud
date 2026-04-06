@@ -204,7 +204,7 @@ def watch_tasks(logs_client, log_group, task_ids, poll_interval=10):
 
 def main():
     p = argparse.ArgumentParser(description="Launch Deadline Cloud → Fargate transcodes")
-    p.add_argument("--job",    required=True,  help="Deadline job ID")
+    p.add_argument("--job",    required=True, nargs="+", help="Deadline job ID(s)")
     p.add_argument("--step",   help="Single step ID")
     p.add_argument("--steps",  nargs="+", help="Multiple step IDs (launched in parallel)")
     p.add_argument("--auto",   action="store_true",
@@ -216,7 +216,9 @@ def main():
     p.add_argument("--queue",  default=DEFAULTS["queue_id"])
     p.add_argument("--bucket", default=DEFAULTS["bucket"])
     p.add_argument("--region", default=DEFAULTS["region"])
-    p.add_argument("--watch",  action="store_true", help="Tail logs until tasks finish")
+    p.add_argument("--watch",        action="store_true", help="Tail logs until all tasks finish")
+    p.add_argument("--download",     action="store_true", help="Download outputs after tasks finish (implies --watch)")
+    p.add_argument("--download-dir", default=r"D:\out",  help=r"Local directory for downloads (default: D:\out)")
     p.add_argument("--storage", type=int, default=200, help="Fargate ephemeral storage GiB (default 200)")
     p.add_argument("--dry-run", action="store_true", help="Print task defs without launching")
     args = p.parse_args()
@@ -224,23 +226,14 @@ def main():
     if sum(bool(x) for x in [args.step, args.steps, args.auto]) != 1:
         p.error("Provide exactly one of --step, --steps, or --auto")
 
+    if (args.step or args.steps) and len(args.job) > 1:
+        p.error("--step/--steps only work with a single --job")
+
     d = {**DEFAULTS, "region": args.region, "ephemeral_storage_gib": args.storage}
     clients = get_clients(args.region)
     s3, ecs, ec2, logs, deadline = (
         clients["s3"], clients["ecs"], clients["ec2"], clients["logs"], clients["deadline"],
     )
-
-    if args.auto:
-        succeeded = get_succeeded_steps(deadline, args.farm, args.queue, args.job)
-        if not succeeded:
-            print("[auto] no SUCCEEDED steps found for this job.")
-            sys.exit(1)
-        step_ids = [sid for sid, _ in succeeded]
-        print(f"[auto] found {len(step_ids)} succeeded step(s):")
-        for sid, name in succeeded:
-            print(f"  {sid[:16]}…  {name}")
-    else:
-        step_ids = [args.step] if args.step else args.steps
 
     image_uri = f"{d['account_id']}.dkr.ecr.{args.region}.amazonaws.com/{d['ecr_repo']}:latest"
     subnet_id, sg_id = get_default_subnet_and_sg(ec2)
@@ -248,15 +241,35 @@ def main():
 
     launched = []
 
-    for step_id in step_ids:
+    # Build list of (job_id, step_id) pairs across all jobs
+    job_steps = []
+    for job_id in args.job:
+        if args.auto:
+            succeeded = get_succeeded_steps(deadline, args.farm, args.queue, job_id)
+            if not succeeded:
+                print(f"[auto] no SUCCEEDED steps found for {job_id[:16]}…, skipping.")
+                continue
+            print(f"[auto] {job_id[:16]}… — {len(succeeded)} succeeded step(s):")
+            for sid, name in succeeded:
+                print(f"  {sid[:16]}…  {name}")
+            job_steps.extend((job_id, sid) for sid, _ in succeeded)
+        else:
+            step_ids = [args.step] if args.step else args.steps
+            job_steps.extend((job_id, sid) for sid in step_ids)
+
+    if not job_steps:
+        print("[auto] no steps to transcode.")
+        sys.exit(1)
+
+    for job_id, step_id in job_steps:
         # Auto-detect output name from manifest if not specified
-        if args.output and len(step_ids) == 1:
+        if args.output and len(job_steps) == 1:
             output_key = args.output
             shot_name = Path(args.output).stem
         else:
             print(f"[setup] reading manifest for {step_id[:16]}...", end=" ", flush=True)
             shot_name = get_first_filename_from_step(
-                s3, args.bucket, args.farm, args.queue, args.job, step_id
+                s3, args.bucket, args.farm, args.queue, job_id, step_id
             )
             output_key = f"transcode-output/{shot_name}_{args.mode}.{ext}"
             print(f"→ {shot_name}")
@@ -267,7 +280,7 @@ def main():
             "BUCKET":               args.bucket,
             "FARM_ID":              args.farm,
             "QUEUE_ID":             args.queue,
-            "JOB_ID":               args.job,
+            "JOB_ID":               job_id,
             "STEP_ID":              step_id,
             "MODE":                 args.mode,
             "FPS":                  args.fps,
@@ -304,12 +317,24 @@ def main():
     print(f"\n[logs] watch with:")
     print(f"  aws logs tail {d['log_group']} --follow --region {args.region}")
 
-    if args.watch:
+    if args.watch or args.download:
         task_ids = [t[2] for t in launched]
         watch_tasks(logs, d["log_group"], task_ids)
+
+    if args.download:
+        out_dir = Path(args.download_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(f"\n[download] saving to {out_dir} ...")
+        for shot_name, _, _, output_key in launched:
+            local_path = out_dir / Path(output_key).name
+            print(f"  {Path(output_key).name} ...", end=" ", flush=True)
+            s3.download_file(args.bucket, output_key, str(local_path))
+            print("done")
+        print("[download] all files saved.")
+    else:
         print("\n[download] grab your files:")
         for shot_name, _, _, output_key in launched:
-            print(f"  aws s3 cp s3://{args.bucket}/{output_key} D:\\out\\{Path(output_key).name}")
+            print(f"  aws s3 cp s3://{args.bucket}/{output_key} {args.download_dir}\\{Path(output_key).name}")
 
 
 if __name__ == "__main__":
