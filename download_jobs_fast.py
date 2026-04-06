@@ -1,7 +1,5 @@
-import subprocess
 import json
 import os
-import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 import threading
@@ -14,6 +12,7 @@ FARM_ID = "farm-4494c0749acf48a88e65768c71e285f0"
 QUEUE_ID = "queue-da1043cf04dd42f1982f5c4f7f1d57ad"
 S3_BUCKET = "cleanplatefx-bucket-1419213583"
 S3_PREFIX = "DeadlineCloud/Data"
+S3_MANIFESTS_PREFIX = f"DeadlineCloud/Manifests/{FARM_ID}/{QUEUE_ID}"
 MAX_PARALLEL = 50       # concurrent file downloads
 MAX_RETRIES = 3         # retries per file before giving up
 CHUNK_SIZE = 8 * 1024 * 1024  # 8MB read buffer
@@ -37,38 +36,43 @@ def get_s3():
 
 
 def get_manifests(job_id, step_id=None):
-    """Download manifest files for a job/step and return parsed entries."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cmd = [
-            "deadline", "manifest", "download",
-            "--farm-id", FARM_ID,
-            "--queue-id", QUEUE_ID,
-            "--job-id", job_id,
-            "--asset-type", "output",
-            "--json",
-            tmpdir,
-        ]
-        if step_id:
-            cmd += ["--step-id", step_id]
+    """Fetch output manifest files directly from S3, bypassing the CLI."""
+    s3 = get_s3()
+    prefix = f"{S3_MANIFESTS_PREFIX}/{job_id}"
+    if step_id:
+        prefix += f"/{step_id}"
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            print(f"  Failed to get manifest: {result.stderr}")
+    try:
+        # List all manifest objects for this job/step
+        manifest_keys = []
+        paginator = s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                if obj["Key"].endswith("_output"):
+                    manifest_keys.append(obj["Key"])
+
+        if not manifest_keys:
+            print("no output manifests found in S3")
             return []
 
-        info = json.loads(result.stdout)
+        # Download and parse each manifest
         entries = []
-        for item in info.get("downloaded", []):
-            manifest_path = item["local_manifest_path"]
-            with open(manifest_path) as f:
-                manifest = json.load(f)
+        seen_hashes = set()
+        for key in manifest_keys:
+            resp = s3.get_object(Bucket=S3_BUCKET, Key=key)
+            manifest = json.loads(resp["Body"].read())
             for p in manifest["paths"]:
-                entries.append({
-                    "hash": p["hash"],
-                    "path": p["path"],
-                    "size": p["size"],
-                })
+                if p["hash"] not in seen_hashes:
+                    seen_hashes.add(p["hash"])
+                    entries.append({
+                        "hash": p["hash"],
+                        "path": p["path"],
+                        "size": p["size"],
+                    })
         return entries
+    except Exception as e:
+        print(f"Failed to get manifests: {e}")
+        return []
 
 
 def download_file(entry, output_dir):

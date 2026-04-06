@@ -16,6 +16,10 @@ of the parent project.
 
 ## Usage
 
+Eric pasted these instructions:
+python transcode_launch.py  --job job-2b6b744185a34053a361b82faf6e1f8b --auto --download --download-dir "D:\CleanPlate VFX\Projects\Dolly\output"
+
+
 ### Single step
 ```bash
 python transcode_launch.py \
